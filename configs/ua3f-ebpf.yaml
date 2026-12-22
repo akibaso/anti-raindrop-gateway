@@ -1,0 +1,48 @@
+# UA3F —— 负责 WAN 网卡内核态 TCX eBPF L3/L4 协议栈特征统一
+#   1) set_ip_ttl          : 所有 WAN 出站 IPv4 TTL 强制 = 64
+#   2) set_ip_id_zero      : 所有 WAN 出站 IPv4 IPID 强制 = 0
+#   3) set_tcp_syn_window  : 所有 WAN 出站 TCP SYN 窗口强制 = 65535
+#   4) clear_tcp_syn_ts    : 所有 WAN 出站 TCP SYN 抹除 Timestamp 选项（消除时钟偏移特征）
+#
+# 应用层全端口 HTTP UA / Client-Hints 重写与零 RTO 首包微切片由 dpi-shaper(:1082/:1083) 执行，
+# 因此关闭 NFQUEUE desync 以避免 1.8s RTO 重传延迟。
+
+server-mode: SOCKS5
+bind-address: 127.0.0.1
+port: 1080
+
+log-level: warn
+rewrite-mode: GLOBAL
+user-agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+user-agent-regex: ""
+user-agent-partial-replace: false
+include-lan-routes: false
+
+ttl: true
+ipid: true
+tcp_timestamp: true
+tcp_initial_window: true
+bpf-offload: true
+
+l3-rewrite:
+  bpf-offload: true
+  ttl: true
+  ipid: true
+  tcpwin: true
+  tcpts: true
+  block-quic: false
+
+mitm:
+  enabled: false
+  hostname: ""
+  ca-p12: ""
+  ca-p12-base64: ""
+  ca-passphrase: ""
+  insecure-skip-verify: false
+
+desync:
+  reorder: false
+  reorder-bytes: 1500
+  reorder-packets: 8
+  inject: false
+  inject-ttl: 3

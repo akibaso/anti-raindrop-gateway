@@ -1,0 +1,10 @@
+# Build artifacts
+/bin/
+/dist/
+/dpi-shaper
+*.out
+*.test
+.DS_Store
+configs/gateway.env
+scripts/__pycache__/
+*.pyc

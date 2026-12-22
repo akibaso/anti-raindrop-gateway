@@ -1,0 +1,15 @@
+[Unit]
+Description=Anti-Raindrop Gateway WAN Ingress CAKE SQM on ifb0 (dual-dsthost nat)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/anti-raindrop-gateway/gateway.env
+Environment=WAN_IF=eth0 CAKE_INGRESS_BW=180Mbit CAKE_RTT=50ms
+ExecStart=/bin/bash -c 'modprobe ifb numifbs=1; ip link show ifb0 >/dev/null 2>&1 || ip link add ifb0 type ifb; ip link set dev ifb0 up; tc qdisc del dev "$WAN_IF" ingress 2>/dev/null || true; tc qdisc add dev "$WAN_IF" handle ffff: ingress; tc filter add dev "$WAN_IF" parent ffff: protocol all u32 match u32 0 0 action mirred egress redirect dev ifb0; tc qdisc replace dev ifb0 root cake bandwidth "$CAKE_INGRESS_BW" diffserv4 dual-dsthost nat ingress rtt "$CAKE_RTT"'
+ExecStop=/bin/bash -c 'tc qdisc del dev "$WAN_IF" ingress 2>/dev/null || true; ip link set dev ifb0 down 2>/dev/null || true'
+
+[Install]
+WantedBy=multi-user.target

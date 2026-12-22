@@ -1,0 +1,349 @@
+#!/usr/sbin/nft -f
+#
+# Anti-Raindrop Gateway — 校园网本地抗 DPI 高速直出网关 nftables 策略模板
+#
+# 分层流量治理与抗检测架构：
+#   - 第一层 (L4 TCP 主干)：nftables TPROXY 将内网全部 TCP 单跳导入 dpi-shaper(:@TPROXY_PORT@)
+#       -> 全端口 HTTP UA / Client-Hints 归一化 + 零 RTO 首包微切片 + TLS ClientHello 自愈
+#       -> 携带 SO_MARK (@OUT_MARK_HEX@) 直出 WAN (@WAN_IF@)
+#       -> 经 WAN TCX eBPF (UA3F) + ttl_post 双保险强制 TTL=64、IPID=0、TCP Win=65535、清除 Timestamp
+#   - 第二层 (QUIC/TQUIC 秒级回退)：UDP 80/443/8080/8443 与 14000-14005 (仅 Long Header)
+#       经 TPROXY 导入 dpi-shaper(:@QUIC_REJECT_PORT@)，伪造原目标源地址 <0.5ms 回复 RFC 9000 / gQUIC
+#       Version Negotiation，规避校园网 UDP 防 PCDN 令牌桶限速并引导客户端无感回退高速 TCP。
+#   - 第三层 (物理防漏与协议栈收敛)：
+#       1) WAN 侧完全阻断 IPv6（消除 SLAAC/NDP/EUI-64/Hop-Limit 多设备指纹）；
+#       2) LAN DNS(53)/NTP(123) 透明劫持至网关本机，消除明文 DNS 与跨设备时钟偏移；
+#       3) forward 链严禁任何未整形 LAN 原始 TCP 报文直接路由到 WAN (LAN-WAN-TCP-LEAK)。
+#
+# 说明：刻意不使用 flush ruleset，避免破坏宿主机 NetworkManager 或其他独立 nftables 表。
+
+destroy table inet router
+
+define WAN_IF = "@WAN_IF@"
+define LAN_IF = "@LAN_IF@"
+define LAN_ADDR = @LAN_ADDR@
+define LAN4_CIDR = @LAN4_CIDR@
+define LAN6_CIDR = @LAN6_CIDR@
+define UPSTREAM_DNS = @UPSTREAM_DNS@
+
+define SHAPER_SOCKS_PORT = 1082
+define SHAPER_TPROXY = @TPROXY_PORT@
+define QUIC_FAST_REJECT = @QUIC_REJECT_PORT@
+define TPROXY_MARK = @TPROXY_MARK@
+define OUT_MARK = @OUT_MARK_HEX@
+define VOICE_MARK = @VOICE_MARK@
+define BYPASS_MARK = @BYPASS_MARK@
+define WAN_MSS = @WAN_MSS@
+
+# 不可路由/保留网段（完整保留 RFC 6598 CGNAT 100.64.0.0/10、RFC 6890 192.0.0.0/24、RFC 2544 198.18.0.0/15 等）
+define BOGUS_NO_CAMPUS = {
+	0.0.0.0/8,
+	100.64.0.0/10,
+	127.0.0.0/8,
+	169.254.0.0/16,
+	192.0.0.0/24,
+	192.0.2.0/24,
+	192.88.99.0/24,
+	198.18.0.0/15,
+	198.51.100.0/24,
+	203.0.113.0/24,
+	224.0.0.0/4,
+	240.0.0.0/4
+}
+
+# 私网地址空间（用于拦截内网侧面向非授权 RFC1918 地址的 P2P 打洞与扫描探测）
+define RFC1918_NETS = {
+	10.0.0.0/8,
+	172.16.0.0/12,
+	192.168.0.0/16
+}
+
+# 校内门户、实验服务器与研发服务常用合法 TCP 端口白名单（仅针对 RFC1918 校内目标）
+define CAMPUS_TCP_SERVICE_PORTS = {
+	21, 22, 80, 111, 135, 139, 443, 445,
+	1433, 2049, 2179, 2222, 3000, 3260, 3306, 3389,
+	5000, 5173, 5432, 5900, 5985, 5986, 6006, 6379,
+	7860, 8000, 8080, 8443, 8501, 8888, 9000, 9090,
+	11434, 27017
+}
+
+define CAMPUS_UDP_SERVICE_PORTS = { 111, 2049, 3389 }
+
+# 常见局域网发现 / 广播协议端口（严禁跨路由或泄露到 WAN）
+define LAN_DISCOVERY_UDP_PORTS = { 137, 138, 139, 1900, 3702, 5353, 5355 }
+define RFC1918_PROBE_PORTS = { 137, 138, 11010-11012, 60100-60110, 60113-60119 }
+
+table inet router {
+	# 由 router-direct-routes.sh 动态同步当前 WAN 直连子网，用于防回环与探测过滤
+	set wan_subnet {
+		type ipv4_addr
+		flags interval
+	}
+
+	# 可选：允许直连访问的校内实验网段（默认空，按需用 nft add element 注入）
+	set campus_direct_nets {
+		type ipv4_addr
+		flags interval
+	}
+
+	# 可选：豁免 QUIC VN 拦截或死节点快速 RST 的内网特定主机（默认空）
+	set quic_bypass_hosts {
+		type ipv4_addr
+	}
+
+	# 可选：触发过载限速惩罚的内网主机集合（1h 自动老化）
+	set qos_penalty {
+		type ipv4_addr
+		flags timeout
+		timeout 1h
+	}
+
+	# 由 dpi-shaper 运行时维护的跨网不可达 CDN 死节点集合（45s 自动过期）
+	set dead_wan_ep {
+		type ipv4_addr . inet_service
+		flags timeout
+		timeout 45s
+	}
+
+	set dead_wan_ip {
+		type ipv4_addr
+		flags timeout
+		timeout 45s
+	}
+
+	# -------------------------------------------------------------------------
+	# 1) 出站内核态后备归一化（与 WAN TCX eBPF 构成双保险）
+	# -------------------------------------------------------------------------
+	chain ttl_post {
+		type filter hook postrouting priority mangle; policy accept;
+
+		# 强制阻断 WAN 侧一切 IPv6 出站（消除 SLAAC/NDP/EUI-64 与 Hop-Limit 暴露）
+		oifname $WAN_IF meta nfproto ipv6 counter drop comment "WAN-IPV6-EGRESS-DROP"
+
+		# IPv4 TTL 与 IPID 后备归一化：即使 UA3F 重启瞬间也不泄露非 64 TTL 或递增 IPID
+		# 说明：刻意不使用 `ip frag-off set 0x4000` —— 覆写整个 16 位 frag-off 会清零
+		# 大尺寸分片 UDP 报文（如富媒体图片上传分片）的 MF 位与片偏移导致对端重组失败。
+		oifname $WAN_IF ip ttl set 64
+		oifname $WAN_IF ip id set 0
+
+		# 可选 TCP MSS 钳制：避免跨 Wi-Fi 桥或小 MTU 校园链路触发 PMTU 黑洞
+		oifname $WAN_IF tcp flags syn tcp option maxseg size > $WAN_MSS tcp option maxseg size set $WAN_MSS
+
+		# 为 WAN CAKE (diffserv3 + flows + wash + ack-filter) 提供极简无状态三档 DSCP 分类：
+		#   - Voice 高优桶 (EF) : 携带 VOICE_MARK 的低时延实时流；
+		#   - Bulk 背景桶 (CS1) : 由 dpi-shaper 对 BACKGROUND_CLIENT_CIDRS 静态标记；
+		#   - Best Effort (CS0) : 其余所有日常流量，CAKE 出队前由 wash 统一清零 DSCP=0。
+		oifname $WAN_IF meta mark $VOICE_MARK ip dscp set ef
+		oifname $WAN_IF ip dscp != { cs1, ef } ip dscp set 0
+	}
+
+	# -------------------------------------------------------------------------
+	# 2) 单主机新建 TCP SYN 速率护栏（防 P2P/扫描风暴触发防共享连接数阈值）
+	# -------------------------------------------------------------------------
+	chain lan_conn_limit {
+		type filter hook prerouting priority mangle - 10; policy accept;
+
+		iifname $LAN_IF ip saddr $LAN4_CIDR ct state new \
+			tcp flags & (syn | ack) == syn \
+			meter tcp_conn_per_host { ip saddr limit rate over 500/second burst 2000 packets } \
+			counter drop comment "LAN-SYN-RATE-LIMIT"
+	}
+
+	# -------------------------------------------------------------------------
+	# 3) 不可达地址与 RFC1918 私网 P2P 打洞扫描拦截
+	# -------------------------------------------------------------------------
+	chain lan_private {
+		type filter hook prerouting priority mangle - 5; policy accept;
+
+		# 本内网与常规基础设施通信放行
+		iifname $LAN_IF ip saddr $LAN4_CIDR ip daddr $LAN4_CIDR return
+		iifname $LAN_IF ip saddr $LAN4_CIDR ip daddr $UPSTREAM_DNS return
+		iifname $LAN_IF ip saddr $LAN4_CIDR icmp type echo-request return
+		iifname $LAN_IF ip saddr $LAN4_CIDR udp dport { 53, 67, 123 } return
+		iifname $LAN_IF ip saddr $LAN4_CIDR tcp dport { 22, 53, $SHAPER_SOCKS_PORT } return
+
+		# 拦截保留/不可达目标地址，避免无意义探测包穿出网关
+		iifname $LAN_IF ip saddr $LAN4_CIDR ip daddr $BOGUS_NO_CAMPUS counter drop comment "LAN-BOGUS-DROP"
+
+		# 拦截针对 RFC1918 私网的常见 P2P/广播探测端口
+		iifname $LAN_IF ip saddr $LAN4_CIDR ip daddr $RFC1918_NETS \
+			meta l4proto { tcp, udp } th dport $RFC1918_PROBE_PORTS \
+			counter drop comment "LAN-RFC1918-PROBE-DROP"
+
+		# 允许显式声明的校内直连网段与标准校内服务端口
+		iifname $LAN_IF ip saddr $LAN4_CIDR ip daddr @campus_direct_nets return
+		iifname $LAN_IF ip saddr $LAN4_CIDR ip daddr $RFC1918_NETS tcp dport $CAMPUS_TCP_SERVICE_PORTS return
+		iifname $LAN_IF ip saddr $LAN4_CIDR ip daddr $RFC1918_NETS udp dport $CAMPUS_UDP_SERVICE_PORTS return
+
+		# 拦截其余未授权 RFC1918 横向探测
+		iifname $LAN_IF ip saddr $LAN4_CIDR ip daddr $RFC1918_NETS counter drop comment "LAN-RFC1918-UNLISTED-DROP"
+	}
+
+	# -------------------------------------------------------------------------
+	# 4) 核心 TPROXY 流量截获、QUIC 秒级回退与死节点快速 RST
+	# -------------------------------------------------------------------------
+	chain mark_lan {
+		type filter hook prerouting priority mangle + 5; policy accept;
+
+		# 放行已由外部策略标记的旁路流量与高优标记流量
+		meta mark $BYPASS_MARK return
+		meta mark $VOICE_MARK return
+		meta mark $OUT_MARK return
+
+		# LAN 侧禁止 IPv6 穿透至 WAN（本地链路发现由链路层自处理，非本机 IPv6 直接阻断）
+		iifname $LAN_IF meta nfproto ipv6 ip6 saddr $LAN6_CIDR ip6 daddr != $LAN6_CIDR \
+			counter drop comment "LAN-IPV6-WAN-BLOCK"
+
+		# 内网互访、组播、广播与网关本机地址直接放行
+		iifname $LAN_IF ip daddr { $LAN4_CIDR, 224.0.0.0/4, 255.255.255.255 } return
+		iifname $LAN_IF fib daddr type local return
+		iifname $LAN_IF udp dport { 53, 67, 68, 123 } return
+		iifname $LAN_IF tcp dport 53 return
+
+		# 阻断易暴露独立客户端指纹的明文/专用 UDP 协议与 DoT/DoQ：
+		#   - 853/udp (DoQ), 8000/udp (legacy IM), 8053/udp (telemetry)
+		#   - 1900/3702/5353/5355/udp (SSDP/WSD/mDNS/LLMNR)
+		#   - 853/tcp (DoT -> 强制回落本地统一加密 DNS)
+		iifname $LAN_IF udp dport { 853, 8000, 8053 } counter reject with icmp type port-unreachable comment "LAN-DPI-UDP-REJECT"
+		iifname $LAN_IF udp dport { 1900, 3702, 5353, 5355 } counter drop comment "LAN-DPI-UDP-BLOCK"
+		iifname $LAN_IF tcp dport 853 counter reject with tcp reset comment "LAN-DOT-BLOCK"
+
+		# 放行标准 STUN / WireGuard 端口，避免与 QUIC 快速拒绝规则冲突
+		iifname $LAN_IF udp dport { 3478, 51820 } return comment "LAN-STUN-WG-BYPASS"
+		iifname $LAN_IF udp sport { 3478, 51820 } return comment "LAN-STUN-WG-RETURN"
+
+		# QUIC / TQUIC Version-Negotiation 秒级回退（规避校园网 UDP ~3.8MB 突发 / ~2.5Mbps 限速墙）：
+		#   - UDP 80/443/8080/8443 全量导入 dpi-shaper(:@QUIC_REJECT_PORT@) 伪造原目标地址秒回 VN 包；
+		#   - UDP 14000-14005 仅匹配 QUIC Long Header (@th,64,2 == 3)，100% 放行实时音视频 RTP 流。
+		iifname $LAN_IF ip saddr != @quic_bypass_hosts udp dport { 80, 443, 8080, 8443 } \
+			counter tproxy ip to :$QUIC_FAST_REJECT meta mark set $TPROXY_MARK accept comment "LAN-QUIC-FAST-REJECT"
+		iifname $LAN_IF ip saddr != @quic_bypass_hosts udp dport 14000-14005 @th,64,2 == 3 \
+			counter tproxy ip to :$QUIC_FAST_REJECT meta mark set $TPROXY_MARK accept comment "LAN-TQUIC-FAST-REJECT"
+
+		# 已确认跨网不通的死 CDN 节点：在进入 TPROXY 提前回 SYN-ACK 前由内核 0.2ms 直接回 TCP RST
+		iifname $LAN_IF ip saddr != @quic_bypass_hosts meta l4proto tcp ip daddr . tcp dport @dead_wan_ep \
+			counter reject with tcp reset comment "LAN-DEAD-WAN-EP-RST"
+		iifname $LAN_IF ip saddr != @quic_bypass_hosts meta l4proto tcp ip daddr @dead_wan_ip \
+			counter reject with tcp reset comment "LAN-DEAD-WAN-IP-RST"
+
+		# 单跳全量 TCP TPROXY 截获直达 dpi-shaper(:@TPROXY_PORT@)
+		iifname $LAN_IF meta l4proto tcp \
+			counter tproxy ip to :$SHAPER_TPROXY meta mark set $TPROXY_MARK accept comment "LAN-TPROXY-TCP"
+	}
+
+	# -------------------------------------------------------------------------
+	# 5) 透明 DNS / NTP 劫持（统一解析出口与时钟源）
+	# -------------------------------------------------------------------------
+	chain nat_pre {
+		type nat hook prerouting priority dstnat; policy accept;
+
+		iifname $LAN_IF udp dport 53 dnat ip to $LAN_ADDR:53 comment "LAN-DNS-UDP-HIJACK"
+		iifname $LAN_IF tcp dport 53 dnat ip to $LAN_ADDR:53 comment "LAN-DNS-TCP-HIJACK"
+		iifname $LAN_IF udp dport 123 dnat ip to $LAN_ADDR:123 comment "LAN-NTP-HIJACK"
+	}
+
+	# -------------------------------------------------------------------------
+	# 6) 出站源地址伪装（仅服务允许放行的非 TCP 协议，如 ICMP / STUN / 音视频 UDP）
+	#    所有 LAN TCP 流量已在 mark_lan 被 TPROXY 截获并由 dpi-shaper 本地重建连接。
+	# -------------------------------------------------------------------------
+	chain nat_post {
+		type nat hook postrouting priority srcnat; policy accept;
+
+		iifname $LAN_IF oifname $WAN_IF ip saddr $LAN4_CIDR meta l4proto { icmp, udp } \
+			counter masquerade comment "LAN-NON-TCP-MASQ"
+	}
+
+	# -------------------------------------------------------------------------
+	# 7) 网关本机入站策略（默认拒绝）
+	# -------------------------------------------------------------------------
+	chain input {
+		type filter hook input priority -300; policy drop;
+
+		iifname "lo" accept
+
+		# 终端休眠/切换 Wi-Fi 唤醒后在老化旧连接上发 PSH,ACK：
+		# 内网侧瞬时回 TCP RST (<1ms 触发客户端重建)，WAN 侧保持静默丢弃隐身。
+		iifname $LAN_IF meta l4proto tcp ct state invalid counter reject with tcp reset comment "LAN-INVALID-TCP-RST"
+		ct state invalid drop
+
+		# 拒绝 WAN 侧一切非预期 IPv6 报文
+		iifname $WAN_IF meta nfproto ipv6 counter drop comment "WAN-IPV6-INPUT-DROP"
+
+		# 放行经 TPROXY 标记的内网 TCP/UDP 报文进入本机透明监听 socket
+		iifname $LAN_IF meta mark $TPROXY_MARK meta l4proto { tcp, udp } \
+			counter accept comment "LAN-TPROXY-INPUT"
+
+		ct state established,related accept
+
+		# 放行内网基础基础设施服务（DNS / DHCP / NTP / ICMP / SSH / 本地 SOCKS5）
+		iifname $LAN_IF udp dport { 53, 67, 123 } accept
+		iifname $LAN_IF tcp dport { 22, 53, $SHAPER_SOCKS_PORT } accept
+		iifname $LAN_IF icmp type echo-request accept
+
+		# 放行 WAN 侧 DHCPv4 续租应答
+		iifname $WAN_IF udp sport 67 udp dport 68 accept
+	}
+
+	# -------------------------------------------------------------------------
+	# 8) 网关本机出站防指纹泄露（阻断 WAN 侧 IPv6 与局域网发现协议）
+	# -------------------------------------------------------------------------
+	chain wan_out {
+		type filter hook output priority filter - 10; policy accept;
+
+		oifname $WAN_IF meta nfproto ipv6 counter drop comment "HOST-WAN-IPV6-DROP"
+		oifname != $WAN_IF return
+		udp dport { 67, 68 } return
+		udp dport $LAN_DISCOVERY_UDP_PORTS counter drop comment "WAN-DISCOVERY-UDP-DROP"
+		tcp dport { 137, 139 } counter drop comment "WAN-DISCOVERY-TCP-DROP"
+		ip daddr { 224.0.0.0/4, 255.255.255.255 } counter drop comment "WAN-MCAST-BCAST-DROP"
+	}
+
+	# -------------------------------------------------------------------------
+	# 9) 转发层独立 UDP/防漏护栏与物理隔离
+	# -------------------------------------------------------------------------
+	chain udp_guard {
+		type filter hook forward priority -280; policy drop;
+
+		meta nfproto ipv6 counter drop comment "FWD-GUARD-IPV6-DROP"
+		iifname $LAN_IF oifname $LAN_IF accept
+		ct state established,related accept
+
+		# 严禁任何 LAN 原始 TCP 报文绕过 TPROXY 直接转发到 WAN
+		iifname $LAN_IF oifname $WAN_IF meta l4proto tcp counter drop comment "LAN-WAN-GUARD-TCP-LEAK"
+
+		# 阻断发现/广播 UDP 跨路由泄露，仅放行经 mark_lan 审查通过的合法非 QUIC UDP 与 ICMP
+		iifname $LAN_IF oifname $WAN_IF udp dport $LAN_DISCOVERY_UDP_PORTS counter drop comment "LAN-WAN-UDP-DISCOVERY-DROP"
+		iifname $LAN_IF oifname $WAN_IF ip saddr $LAN4_CIDR meta l4proto { icmp, udp } accept
+	}
+
+	chain forward {
+		type filter hook forward priority -300; policy drop;
+
+		ct state invalid drop
+		meta nfproto ipv6 counter drop comment "FWD-IPV6-DROP"
+
+		# 惩罚集合双向限速保护
+		ip saddr @qos_penalty meter qos_up { ip saddr limit rate over 1000 kbytes/second burst 512 kbytes } \
+			counter drop comment "QOS-UP"
+		ip daddr @qos_penalty meter qos_down { ip daddr limit rate over 1000 kbytes/second burst 512 kbytes } \
+			counter drop comment "QOS-DOWN"
+
+		ct state established,related accept
+
+		# 源地址防伪造与多播/广播过滤
+		iifname $LAN_IF ip saddr != $LAN4_CIDR counter drop comment "LAN-SPOOF-DROP"
+		iifname $LAN_IF ip daddr { 224.0.0.0/4, 255.255.255.255 } drop
+		iifname $LAN_IF udp dport { 67, 68, 137, 138, 139, 1900, 3702, 5353, 5355 } drop
+		iifname $LAN_IF tcp dport { 137, 139 } drop
+
+		# 物理防漏：严禁任何未整形 LAN 原始 TCP 报文直接经内核转发到校园网 WAN
+		iifname $LAN_IF oifname $WAN_IF meta l4proto tcp counter drop comment "LAN-WAN-TCP-LEAK"
+
+		# 放行内网互访与经审查的 ICMP / 非 QUIC UDP 出站
+		iifname $LAN_IF oifname $LAN_IF accept
+		iifname $LAN_IF oifname $WAN_IF meta l4proto { icmp, udp } accept
+
+		# 默认拒绝 WAN -> LAN 未经请求的新建入站连接
+		iifname $WAN_IF oifname $LAN_IF counter drop comment "WAN-LAN-DROP"
+	}
+}

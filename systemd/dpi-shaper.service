@@ -1,0 +1,21 @@
+[Unit]
+Description=Anti-Raindrop Gateway Zero-RTO Traffic Shaper (HTTP UA / TLS Split / QUIC VN / CAKE)
+After=network-online.target
+Wants=network-online.target
+Before=ua3f.service
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=-/etc/anti-raindrop-gateway/gateway.env
+Environment=WAN_IF=eth0 SHAPER_LISTEN=127.0.0.1:1082 TPROXY_LISTEN=0.0.0.0:1083 QUIC_REJECT_LISTEN=0.0.0.0:1084 METRICS_LISTEN=127.0.0.1:9092 OUT_MARK=7896
+ExecStart=/usr/local/bin/dpi-shaper -listen $SHAPER_LISTEN -tproxy $TPROXY_LISTEN -quic-reject $QUIC_REJECT_LISTEN -stats $METRICS_LISTEN -mark $OUT_MARK -cake-if $WAN_IF
+Restart=always
+RestartSec=1
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

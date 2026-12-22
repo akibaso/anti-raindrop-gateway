@@ -1,0 +1,23 @@
+=== tc qdisc <WAN_IF> ===
+qdisc cake <handle>: root refcnt 2 bandwidth 85Mbit diffserv3 flows nonat wash ack-filter split-gso rtt 50ms raw overhead 0
+qdisc ingress ffff: parent ffff:fff1 ----------------
+=== tc qdisc ifb0 ===
+qdisc cake <handle>: root refcnt 2 bandwidth 180Mbit diffserv4 dual-dsthost nat nowash ingress no-ack-filter split-gso rtt 50ms raw overhead 0
+=== ethtool -k <WAN_IF> (tso/gso/gro) ===
+tcp-segmentation-offload: off
+generic-segmentation-offload: off
+generic-receive-offload: on
+=== gso_max_segs ===
+gso_max_segs 1
+=== bpftool tcx <WAN_IF> ===
+xdp:
+
+tc:
+<WAN_IF>(<ifindex>) tcx/egress set_ip_id_zero prog_id <prog_id> link_id <link_id>
+<WAN_IF>(<ifindex>) tcx/egress set_ip_ttl prog_id <prog_id> link_id <link_id>
+<WAN_IF>(<ifindex>) tcx/egress set_tcp_syn_window prog_id <prog_id> link_id <link_id>
+<WAN_IF>(<ifindex>) tcx/egress clear_tcp_syn_ts prog_id <prog_id> link_id <link_id>
+
+flow_dissector:
+
+netfilter:
