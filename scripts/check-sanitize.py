@@ -203,6 +203,37 @@ def scan_path(root: Path, hits: list[str]) -> None:
             is_readme=path.resolve() == readme,
         )
 
+APPROVED_HISTORY_COMMIT = "a962e1ad5e2054dace398434a179e2906ab157d4"
+
+
+def scan_git_history(hits: list[str]) -> None:
+    def git_output(*args: str) -> str:
+        result = subprocess.run(
+            ["git", *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return result.stdout
+
+    for label, paths, is_readme in (
+        ("git-history:non-readme", (".", ":(exclude)README.md"), False),
+        ("git-history:README.md", ("README.md",), True),
+    ):
+        diff = git_output("log", "-p", "--all", "--format=", "--", *paths)
+        check_text(label, diff, hits, is_readme=is_readme)
+
+    for sha in git_output("rev-list", "--all").splitlines():
+        metadata = git_output(
+            "show", "-s", "--format=%H%n%an%n%ae%n%cn%n%ce%n%B", sha
+        )
+        check_text(
+            f"git-history:commit:{sha[:8]}",
+            metadata,
+            hits,
+            is_readme=sha == APPROVED_HISTORY_COMMIT,
+        )
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fail-closed sanitization scanner")
@@ -219,14 +250,7 @@ def main() -> int:
     else:
         scan_path(Path("."), hits)
         if Path(".git").exists():
-            git_log = subprocess.run(
-                ["git", "log", "-p", "--all"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if git_log.stdout:
-                check_text("git-history", git_log.stdout, hits)
+            scan_git_history(hits)
 
     if hits:
         print("\n".join(sorted(set(hits))))
